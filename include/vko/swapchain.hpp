@@ -1,8 +1,10 @@
 // Copyright (c) 2025 Pyarelal Knowles, MIT License
 #pragma once
 
+#include <functional>
 #include <limits>
 #include <queue>
+#include <utility>
 #include <vko/adapters.hpp>
 #include <vko/command_recording.hpp>
 #include <vko/handles.hpp>
@@ -80,6 +82,48 @@ private:
     PFN_vkWaitForFences m_vkWaitForFences = nullptr;
 };
 
+
+// A SemaphoreValue that waits on destruction.
+// TODO: do we want to make SemaphoreValue wait methods accept a function
+// pointer like WaitingFence? Something still ends up holding the device anyway,
+// so I'm leaning towards keeping it templated on the type. That would
+// propagates all the way through the swapchains, so instead we type erase with
+// std::function... ew.
+class WaitingSemaphore {
+public:
+    template <device_and_commands DeviceAndCommands>
+    WaitingSemaphore(const DeviceAndCommands& device, SemaphoreValue semaphore)
+        : m_wait([&device, semaphore = std::move(semaphore)] { semaphore.wait(device); }) {}
+    ~WaitingSemaphore() { free(); }
+    WaitingSemaphore(const WaitingSemaphore&) = delete;
+    WaitingSemaphore& operator=(const WaitingSemaphore&) = delete;
+    WaitingSemaphore(WaitingSemaphore&& other) noexcept
+        : m_wait(std::exchange(other.m_wait, {})) {}
+    WaitingSemaphore& operator=(WaitingSemaphore&& other) noexcept {
+        if (this != &other) {
+            free();
+            m_wait = std::exchange(other.m_wait, {});
+        }
+        return *this;
+    }
+
+    void wait() const {
+        if (m_wait)
+            m_wait();
+    }
+
+private:
+    void free() noexcept {
+        try {
+            wait();
+        } catch (const std::exception& e) {
+            ignoreException(e);
+        }
+    }
+
+    std::function<void()> m_wait;
+};
+
 // Pool of binary semaphores with fence-tracked reuse for acquire/present
 // cycles. Avoids creating new semaphores by tracking which ones are safe to
 // reuse via fences. Typical usage: acquire semaphore before
@@ -109,16 +153,23 @@ public:
     void endBatch(WaitingFence&& fence) {
         // Always store the fence, even if no semaphores were acquired this batch
         // The fence tracks when the present completes, independent of semaphore lifecycle
-        inFlight.emplace(std::move(currentBatch), std::move(fence));
+        inFlight.emplace(std::move(currentBatch), CompletionSignal(std::move(fence)));
         currentBatch = std::move(emptyVector); // Reuse capacity
     }
 
-    size_t size() const { return totalSemaphores; }
+    void endBatch(WaitingSemaphore&& semaphore) {
+        // Always store the fence, even if no semaphores were acquired this batch
+        // The fence tracks when the present completes, independent of semaphore lifecycle
+        inFlight.emplace(std::move(currentBatch), CompletionSignal(std::move(semaphore)));
+        currentBatch = std::move(emptyVector); // Reuse capacity
+    }
+
+    [[nodiscard]] size_t size() const { return totalSemaphores; }
 
     // Wait for all semaphores to become ready. Returns true if all batches are
     // ready.
     template <device_and_commands DeviceAndCommands>
-    bool tryWait(const DeviceAndCommands& device) {
+    [[nodiscard]] bool tryWait(const DeviceAndCommands& device) {
         while (!inFlight.empty()) {
             if (!reuseOne(device))
                 return false;
@@ -173,7 +224,8 @@ private:
     }
 
     using Semaphores = std::vector<Semaphore>;
-    std::queue<std::pair<Semaphores, WaitingFence>> inFlight; // Still in use
+    using CompletionSignal = std::variant<WaitingFence, WaitingSemaphore>;
+    std::queue<std::pair<Semaphores, CompletionSignal>> inFlight; // Still in use
     Semaphores currentBatch;        // Semaphores that do not have a completion fence yet
     Semaphores available;           // Ready for reuse
     Semaphores emptyVector;         // Allows recycling the vector heap allocation
@@ -259,11 +311,11 @@ public:
     // Acquire next swapchain image using provided semaphore
     // User is responsible for managing semaphore lifecycle and reuse
     template <device_and_commands DeviceAndCommands>
-    uint32_t acquire(const DeviceAndCommands& device, VkSemaphore acquireSemaphore,
+    uint32_t acquire(const DeviceAndCommands& device, VkSemaphore acquireSemaphore, VkFence fence,
                      uint64_t timeout) {
         auto imageIndex = std::numeric_limits<uint32_t>::max();
         check(device.vkAcquireNextImageKHR(device, m_swapchain, timeout, acquireSemaphore,
-                                           VK_NULL_HANDLE, &imageIndex));
+                                           fence, &imageIndex));
         return imageIndex;
     }
 
@@ -321,14 +373,23 @@ public:
     template <device_and_commands DeviceAndCommands>
     std::pair<uint32_t, VkSemaphore> acquire(const DeviceAndCommands& device, uint64_t timeout) {
         VkSemaphore acquireSem = m_semaphorePool.acquire(device);
-        uint32_t    imageIndex = m_swapchain.acquire(device, acquireSem, timeout);
+        Fence acquireFence(device, VkFenceCreateInfo{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                                                     .pNext = nullptr,
+                                                     .flags = 0});
+        uint32_t imageIndex = m_swapchain.acquire(device, acquireSem, acquireFence, timeout);
+
+        // Acquire was successful; don't destroy the semaphore until the fence is signalled
+        m_semaphorePool.endBatch(WaitingFence(device, std::move(presentFence)));
+
         return {imageIndex, acquireSem};
     }
 
     // Get a render-finished semaphore for the user to signal when rendering completes
     template <device_and_commands DeviceAndCommands>
-    VkSemaphore getRenderSemaphore(const DeviceAndCommands& device) {
-        return m_semaphorePool.acquire(device);
+    VkSemaphore getRenderSemaphore(const DeviceAndCommands& device, SemaphoreValue futureSubmitSemaphore) {
+        auto result = m_semaphorePool.acquire(device);
+        m_semaphorePool.endBatch(std::move(futureSubmitSemaphore));
+        return result;
     }
 
     // Present with automatic fence tracking for semaphore reuse. Requires
@@ -353,9 +414,19 @@ public:
         try {
             m_swapchain.present(device, queue, index, renderFinished, &fenceInfo);
         } catch (const ResultException<VK_ERROR_OUT_OF_DATE_KHR>& e) {
-            // Vulkan, or maybe just the validation layer, has still consumed
-            // the fence even when out of date is returned. This simple solution
-            // of waiting on it avoids the error.
+            // Vulkan has still consumed the fence even when out of date is
+            // returned. This simple solution of waiting on it avoids the error.
+            // TODO: maybe there's a nicer way to implicitly wait as the stack
+            // unwinds
+            device.vkWaitForFences(device, 1U, presentFence.ptr(), VK_TRUE,
+                                   std::numeric_limits<uint64_t>::max());
+            m_semaphorePool.endBatch(WaitingFence(device, std::move(presentFence)));
+            throw e;
+        } catch (const ResultException<VK_ERROR_SURFACE_LOST_KHR>& e) {
+            // Vulkan has still consumed the fence even when surface lost is
+            // returned. This simple solution of waiting on it avoids the error.
+            // TODO: maybe there's a nicer way to implicitly wait as the stack
+            // unwinds
             device.vkWaitForFences(device, 1U, presentFence.ptr(), VK_TRUE,
                                    std::numeric_limits<uint64_t>::max());
             m_semaphorePool.endBatch(WaitingFence(device, std::move(presentFence)));
@@ -404,8 +475,8 @@ public:
         return m_swapchain.acquire(device, timeout);
     }
     template <device_and_commands DeviceAndCommands>
-    VkSemaphore getRenderSemaphore(const DeviceAndCommands& device) {
-        return m_swapchain.getRenderSemaphore(device);
+    VkSemaphore getRenderSemaphore(const DeviceAndCommands& device, SemaphoreValue futureSubmitSemaphore) {
+        return m_swapchain.getRenderSemaphore(device, std::move(futureSubmitSemaphore));
     }
     template <device_and_commands DeviceAndCommands>
     void present(const DeviceAndCommands& device, VkQueue queue, uint32_t index,
@@ -641,7 +712,7 @@ std::optional<SemaphoreValue> tryPresentFrame(SwapchainType&            swapchai
                  initialLayout);
 
         // Semaphore for presenting after rendering finished
-        VkSemaphore renderFinishedSemaphore = swapchain.getRenderSemaphore(device);
+        VkSemaphore renderFinishedSemaphore = swapchain.getRenderSemaphore(device, cmd.nextSubmitSemaphore());
         std::array  extraSignals            = {VkSemaphoreSubmitInfo{
                         .sType       = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                         .pNext       = nullptr,
