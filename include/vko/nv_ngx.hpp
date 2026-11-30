@@ -157,6 +157,13 @@ inline void check(NVSDK_NGX_Result result) {
     }
 }
 
+inline void reportIfFailure(NVSDK_NGX_Result result) {
+    if (NVSDK_NGX_FAILED(result)) {
+        fprintf(stderr, "%s\n",
+                ("NGX error: " + wchar_to_ascii(GetNGXResultAsString(result))).c_str());
+    }
+}
+
 // Straight init wrapper and error handling
 class ScopedInit {
 public:
@@ -184,7 +191,7 @@ public:
             instance, physicalDevice, device, vkGetInstanceProcAddr, vkGetDeviceProcAddr,
             featureInfo, sdkVersion));
     }
-    ~ScopedInit() { check(NVSDK_NGX_VULKAN_Shutdown1(m_device)); }
+    ~ScopedInit() { reportIfFailure(NVSDK_NGX_VULKAN_Shutdown1(m_device)); }
     ScopedInit(const ScopedInit& other)           = delete;
     ScopedInit operator=(const ScopedInit& other) = delete;
 

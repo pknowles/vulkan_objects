@@ -23,7 +23,7 @@
 
 namespace vko {
 
-class TimelineSubmitCancel : std::exception {
+class TimelineSubmitCancel : public std::exception {
 public:
     const char* what() const noexcept override {
         return "SynchronizedCommandBuffer was never submitted to a TimelineQueue";
@@ -94,15 +94,16 @@ public:
         , m_value(std::move(value)) {}
 
     // Since we cache the signalled state we can provide a special constructor
-    // for an already-signalled semaphore.
+    // for an already-signalled semaphore. Not completely sure this is a good
+    // feature to allow.
     // Danger: cannot be used with waitSemaphoreInfo().
-    // TODO: Consider removing! Use a real signalled semaphore instead or std::optional
     struct already_signalled_t {};
     SemaphoreValue(already_signalled_t)
         : m_signalledCache(true) {}
     static SemaphoreValue makeSignalled() { return SemaphoreValue(already_signalled_t{}); }
 
-    // Wait for the semaphore to be signaled. Returns false on cancellation.
+    // Wait for the semaphore to be signaled. May throw, e.g.
+    // TimelineSubmitCancel or ResultException<VK_ERROR_DEVICE_LOST>.
     template <vko::device_and_commands DeviceAndCommands>
     void wait(DeviceAndCommands& device) const {
         if (m_signalledCache)
@@ -113,23 +114,9 @@ public:
         m_signalledCache = true;
     }
 
-    // Wait for the semaphore to be signaled. Returns false on cancellation. Use
-    // isSignaled() to poll instead of waiting.
-    template <vko::device_and_commands DeviceAndCommands>
-    bool tryWait(DeviceAndCommands& device) const {
-        if (m_signalledCache)
-            return true;
-        try {
-            wait(device);
-        } catch (TimelineSubmitCancel&) {
-            return false;
-        }
-        m_signalledCache = true;
-        return true;
-    }
-
     // Wait for the semaphore to be signaled, up to the given duration. Returns
-    // false on timeout or cancellation.
+    // false on timeout. May throw, e.g. TimelineSubmitCancel or
+    // ResultException<VK_ERROR_DEVICE_LOST>.
     template <vko::device_and_commands DeviceAndCommands, class Rep, class Period>
     bool waitFor(DeviceAndCommands& device, std::chrono::duration<Rep, Period> duration) const {
         if (m_signalledCache)
@@ -141,12 +128,8 @@ public:
                 return false;
         } else {
             const auto begin = Clock::now();
-            try {
-                if (m_value.wait_until(begin + duration) == std::future_status::timeout)
-                    return false;
-            } catch (TimelineSubmitCancel&) {
+            if (m_value.wait_until(begin + duration) == std::future_status::timeout)
                 return false;
-            }
             auto remaining = std::max(begin + duration - Clock::now(), Clock::duration::zero());
             remainingNs = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
         }
@@ -154,8 +137,9 @@ public:
                    waitTimelineSemaphore(device, m_semaphore, m_value.get(), remainingNs);
     }
 
-    // Wait for the semaphore to be signaled, up to the given time point. Returns
-    // false on timeout or cancellation.
+    // Wait for the semaphore to be signaled, up to the given time point.
+    // Returns false on timeout. May throw, e.g. TimelineSubmitCancel or
+    // ResultException<VK_ERROR_DEVICE_LOST>.
     template <vko::device_and_commands DeviceAndCommands, class Clock, class Duration>
     bool waitUntil(DeviceAndCommands&                       device,
                    std::chrono::time_point<Clock, Duration> deadline) const {
@@ -163,12 +147,8 @@ public:
             return true;
         assert(m_semaphore != VK_NULL_HANDLE);
         // First wait for the submission value to become known, up to the deadline.
-        try {
-            if (m_value.wait_until(deadline) == std::future_status::timeout)
-                return false;
-        } catch (TimelineSubmitCancel&) {
+        if (m_value.wait_until(deadline) == std::future_status::timeout)
             return false;
-        }
 
         const auto remaining = std::max(deadline - Clock::now(), Clock::duration::zero());
         uint64_t   remainingNs =
@@ -182,11 +162,10 @@ public:
     [[nodiscard]] bool hasValue() const {
         if (m_signalledCache)
             return true;
-        try {
-            return m_value.wait_for(std::chrono::seconds(0)) != std::future_status::timeout;
-        } catch (TimelineSubmitCancel&) {
+        if (m_value.wait_for(std::chrono::seconds(0)) == std::future_status::timeout)
             return false;
-        }
+        std::ignore = m_value.get(); // possibly throws TimelineSubmitCancel
+        return true;
     }
 
     // Checks the semaphore signalled status.
@@ -480,14 +459,20 @@ public:
         requires std::invocable<Fn, T&>
     size_t consumeReady(const DeviceAndCommands& device, Fn&& callback) {
         auto next = m_entries.begin();
-        while (next != m_entries.end() && next->semaphore.isSignaled(device)) {
-            if constexpr (std::same_as<std::invoke_result_t<Fn, T&>, bool>) {
-                if (!callback(next->value))
-                    break;
-            } else {
-                callback(next->value);
+        try {
+            while (next != m_entries.end() && next->semaphore.isSignaled(device)) {
+                if constexpr (std::same_as<std::invoke_result_t<Fn, T&>, bool>) {
+                    if (!callback(next->value))
+                        break;
+                } else {
+                    callback(next->value);
+                }
+                ++next;
             }
-            ++next;
+        } catch (...) {
+            // Remove what was processed even when there was an exception
+            m_entries.erase(m_entries.begin(), next);
+            throw;
         }
         size_t processed = std::distance(m_entries.begin(), next);
         m_entries.erase(m_entries.begin(), next);
@@ -535,10 +520,17 @@ public:
             // Assumes waiting on the newest semaphore guarantees all older
             // semaphores are also signaled
             m_entries.back().semaphore.wait(device);
-            for (auto& entry : m_entries) {
-                callback(entry.value);
+            auto it = m_entries.begin();
+            try {
+                for (; it != m_entries.end(); ++it) {
+                    callback(it->value);
+                }
+                m_entries.clear();
+            } catch (...) {
+                // clear what was processed (not the failed item; do we want to?)
+                m_entries.erase(m_entries.begin(), it);
+                throw;
             }
-            m_entries.clear();
         }
     }
 
@@ -735,8 +727,8 @@ public:
                                                     .value       = m_nextValue++,
                                                     .stageMask   = stageMask,
                                                     .deviceIndex = m_deviceIndex};
-        submitPromise.setValue(timelineSignalInfo.value);
         fn(m_queue, timelineSignalInfo);
+        submitPromise.setValue(timelineSignalInfo.value);
     }
 
     // Shortcut for submitting a single command buffer to the timeline queue

@@ -5,9 +5,22 @@
 #include <concepts>
 #include <exception>
 #include <stdexcept>
+#include <stdio.h>
+#include <tuple>
 #include <vulkan/vulkan_core.h>
 
 namespace vko {
+
+// Caught exceptions in vko destructors go here. E.g. it is common for
+// destructors to wait for their owned objects to finish being used, but if the
+// device is lost, that wait fails.
+inline void ignoreException(const std::exception& e) {
+#if defined(NDEBUG)
+    std::ignore = e;
+#else
+    fprintf(stderr, "Ignored exception: %s\n", e.what());
+#endif
+}
 
 class Exception : public std::exception {
 public:
