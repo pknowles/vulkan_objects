@@ -72,6 +72,47 @@
 
 namespace vko {
 
+class DownloadConsumerInterface {
+public:
+    virtual ~DownloadConsumerInterface() = default;
+    // ready==false implies a cancel. Saves a vtable ptr; kinda ugly
+    virtual void consumeSubrange(size_t index, bool ready) = 0;
+};
+
+// Move-only promise; auto cancels on destruction
+class DownloadConsumerSubrangePromise {
+public:
+    DownloadConsumerSubrangePromise(std::shared_ptr<DownloadConsumerInterface> consumer,
+                                    size_t                                     subrangeIndex)
+        : m_consumer(std::move(consumer))
+        , m_subrangeIndex(subrangeIndex) {}
+    ~DownloadConsumerSubrangePromise() { free(); }
+    DownloadConsumerSubrangePromise(const DownloadConsumerSubrangePromise& other)     = delete;
+    DownloadConsumerSubrangePromise(DownloadConsumerSubrangePromise&& other) noexcept = default;
+    DownloadConsumerSubrangePromise&
+    operator=(const DownloadConsumerSubrangePromise& other) = delete;
+    DownloadConsumerSubrangePromise& operator=(DownloadConsumerSubrangePromise&& other) noexcept {
+        free();
+        m_consumer      = std::move(other.m_consumer);
+        m_subrangeIndex = other.m_subrangeIndex;
+        return *this;
+    }
+    void consumeSubrange() { m_consumer->consumeSubrange(m_subrangeIndex, true); }
+    void cancelSubrange() { m_consumer->consumeSubrange(m_subrangeIndex, false); }
+
+private:
+    void free() noexcept {
+        try {
+            if (m_consumer)
+                cancelSubrange();
+        } catch (const std::exception& e) {
+            ignoreException(e);
+        }
+    }
+    std::shared_ptr<DownloadConsumerInterface> m_consumer;
+    size_t                                     m_subrangeIndex = std::numeric_limits<size_t>::max();
+};
+
 // Helper concept to check if a function can be called with compatible span types
 // This is more lenient than exact type matching, allowing const/non-const variations
 template <class Fn, class T>
@@ -104,7 +145,7 @@ concept staging_allocator =
              // Callback just before the buffer is destroyed. Passed true if the
              // buffer's semaphore is signalled. False if the staging allocator
              // is destroyed before endBatch() is called.
-             std::function<void(bool)> destruct) {
+             DownloadConsumerSubrangePromise destruct) {
         // Try to allocate a staging buffer up to the given size. A partial
         // allocation is allowed and multiple staging buffers may be needed to
         // complete the staging operation. If this returns false, the staging
@@ -112,11 +153,11 @@ concept staging_allocator =
         // cycling old buffers. This call may block until a buffer is ready,
         // depending on the implementation strategy. Note that the backing
         // allocator can always throw too.
-        { t.template tryWith<int>(size, populate, destruct) } -> std::same_as<bool>;
+        { t.template tryWith<int>(size, populate, std::move(destruct)) } -> std::same_as<bool>;
         // Same as tryWith(), but returns a pointer to the allocated buffer.
         // Returns nullptr if allocation fails.
         {
-            t.template allocateUpTo<int>(size, destruct)
+            t.template allocateUpTo<int>(size, std::move(destruct))
         } -> std::same_as<BoundBuffer<int, typename T::Allocator>*>;
         // Simpler overloads without per-buffer callbacks
         { t.template tryWith<int>(size, populate) } -> std::same_as<bool>;
@@ -129,7 +170,7 @@ concept staging_allocator =
         } -> std::same_as<std::optional<std::pair<BoundBuffer<int, typename T::Allocator>&,
                                                   BoundBuffer<int, typename T::Allocator>&>>>;
         // Register a callback for the current batch
-        { t.registerBatchCallback(destruct) } -> std::same_as<void>;
+        { t.registerBatchCallback(std::move(destruct)) } -> std::same_as<void>;
         // Provide a ready-semaphore for all buffers allocated since the last
         // call to endBatch(). Buffers cannot be destroyed until the
         // semaphore is signalled.
@@ -167,8 +208,8 @@ public:
         , m_bufferUsageFlags(usage) {}
 
     DedicatedStagingPool(DedicatedStagingPool&&) = default;
-    DedicatedStagingPool& operator=(DedicatedStagingPool&& other) noexcept {
-        finalizeAllWork();
+    DedicatedStagingPool& operator=(DedicatedStagingPool&& other) {
+        finalizeAllWork(); // may throw
         m_device           = other.m_device;
         m_allocator        = other.m_allocator;
         m_bufferUsageFlags = other.m_bufferUsageFlags;
@@ -178,7 +219,13 @@ public:
         return *this;
     }
 
-    ~DedicatedStagingPool() { finalizeAllWork(); }
+    ~DedicatedStagingPool() {
+        try {
+            finalizeAllWork();
+        } catch (const std::exception& e) {
+            ignoreException(e);
+        }
+    }
 
     // Primary implementation without per-buffer callback
     template <class T>
@@ -197,10 +244,10 @@ public:
     // Overload with per-buffer callback
     template <class T>
     bool tryWith(size_t size, std::function<void(const vko::BoundBuffer<T, Allocator>&)> populate,
-                 std::function<void(bool)> destruct) {
+                 DownloadConsumerSubrangePromise destruct) {
         bool result = tryWith<T>(size, populate);
         if (result) {
-            m_current.destroyCallbacks.emplace_back(std::move(destruct));
+            m_current.subrangePromises.emplace_back(std::move(destruct));
         }
         return result;
     }
@@ -220,10 +267,11 @@ public:
 
     // Overload with per-buffer callback
     template <class T>
-    vko::BoundBuffer<T, Allocator>* allocateUpTo(size_t size, std::function<void(bool)> destruct) {
+    vko::BoundBuffer<T, Allocator>* allocateUpTo(size_t                            size,
+                                                 DownloadConsumerSubrangePromise&& destruct) {
         auto* ptr = allocateUpTo<T>(size);
         if (ptr) {
-            m_current.destroyCallbacks.emplace_back(std::move(destruct));
+            m_current.subrangePromises.emplace_back(std::move(destruct));
         }
         return ptr;
     }
@@ -255,8 +303,8 @@ public:
     }
 
     // Register a callback for the current batch
-    void registerBatchCallback(std::function<void(bool)> callback) {
-        m_current.destroyCallbacks.emplace_back(std::move(callback));
+    void registerBatchCallback(DownloadConsumerSubrangePromise&& callback) {
+        m_current.subrangePromises.emplace_back(std::move(callback));
     }
 
     void endBatch(SemaphoreValue releaseSemaphore) {
@@ -271,8 +319,8 @@ public:
     // Blocking: wait for all batches to complete and invoke their callbacks
     void wait() {
         m_released.waitAndConsume(m_device.get(), [this](Batch& batch) {
-            for (auto& callback : batch.destroyCallbacks) {
-                callback(true);
+            for (auto& callback : batch.subrangePromises) {
+                callback.consumeSubrange();
             }
             m_totalSize -= batch.size;
         });
@@ -294,8 +342,8 @@ private:
     void checkAndInvokeCompletedCallbacks() {
         // Greedily invoke and cleanup completed batches
         m_released.consumeReady(m_device.get(), [this](Batch& batch) {
-            for (auto& callback : batch.destroyCallbacks) {
-                callback(true);
+            for (auto& callback : batch.subrangePromises) {
+                callback.consumeSubrange();
             }
             m_totalSize -= batch.size;
         });
@@ -303,21 +351,23 @@ private:
 
     void finalizeAllWork() {
         // Cancel unsubmitted batches (never started, so cancel callbacks)
-        for (auto& callback : m_current.destroyCallbacks) {
-            callback(false);
+        for (auto& callback : m_current.subrangePromises) {
+            callback.cancelSubrange();
         }
 
-        // Wait for submitted batches to finish, then destroy them
+        // Wait for submitted batches to finish, then destroy them. Note that if
+        // any of these throw, the rest are not called. This should not prevent
+        // proper object cleanup though; just the callback processing.
         m_released.waitAndConsume(m_device.get(), [](Batch& batch) {
-            for (auto& callback : batch.destroyCallbacks) {
-                callback(true);
+            for (auto& callback : batch.subrangePromises) {
+                callback.consumeSubrange();
             }
         });
     }
 
     struct Batch {
         std::vector<UniqueAny>                 buffers;
-        std::vector<std::function<void(bool)>> destroyCallbacks;
+        std::vector<DownloadConsumerSubrangePromise> subrangePromises;
         VkDeviceSize                           size = 0;
     };
 
@@ -391,8 +441,8 @@ public:
 
     RecyclingStagingPool(const RecyclingStagingPool& other)            = delete;
     RecyclingStagingPool& operator=(const RecyclingStagingPool& other) = delete;
-    RecyclingStagingPool& operator=(RecyclingStagingPool&& other) noexcept {
-        finalizeAllWork();
+    RecyclingStagingPool& operator=(RecyclingStagingPool&& other) {
+        finalizeAllWork(); // may throw
         m_device               = other.m_device;
         m_allocator            = other.m_allocator;
         m_poolSize             = other.m_poolSize;
@@ -409,7 +459,13 @@ public:
         return *this;
     }
     RecyclingStagingPool(RecyclingStagingPool&& other) noexcept = default;
-    ~RecyclingStagingPool() { finalizeAllWork(); }
+    ~RecyclingStagingPool() {
+        try {
+            finalizeAllWork();
+        } catch (const std::exception& e) {
+            ignoreException(e);
+        }
+    }
 
     // Primary implementation without per-buffer callback
     template <class T>
@@ -419,10 +475,11 @@ public:
 
     // Overload with per-buffer callback
     template <class T>
-    vko::BoundBuffer<T, Allocator>* allocateUpTo(size_t size, std::function<void(bool)> destruct) {
+    vko::BoundBuffer<T, Allocator>* allocateUpTo(size_t                            size,
+                                                 DownloadConsumerSubrangePromise&& destruct) {
         auto result = makeTmpBuffer<T>(size);
         if (result) {
-            m_current.destroyCallbacks.push_back(std::move(destruct));
+            m_current.subrangePromises.push_back(std::move(destruct));
         }
         return result;
     }
@@ -449,19 +506,19 @@ public:
     // Overload with per-buffer callback
     template <class T>
     bool tryWith(size_t size, std::function<void(const BoundBuffer<T, Allocator>&)> populate,
-                 std::function<void(bool)> destruct) {
+                 DownloadConsumerSubrangePromise&& destruct) {
         auto result = makeTmpBuffer<T>(size);
         if (result) {
             populate(*result);
-            m_current.destroyCallbacks.push_back(std::move(destruct));
+            m_current.subrangePromises.push_back(std::move(destruct));
             return true;
         }
         return false;
     }
 
     // Register a callback for the current batch
-    void registerBatchCallback(std::function<void(bool)> callback) {
-        m_current.destroyCallbacks.push_back(std::move(callback));
+    void registerBatchCallback(DownloadConsumerSubrangePromise&& callback) {
+        m_current.subrangePromises.push_back(std::move(callback));
     }
 
     // Mark all buffers in the 'current' pools as free to be recycled once the
@@ -470,7 +527,7 @@ public:
         m_inUse.push_back(std::move(m_current), reuseSemaphore);
         m_current = {};
         assert(m_current.buffers.empty());
-        assert(m_current.destroyCallbacks.empty());
+        assert(m_current.subrangePromises.empty());
     }
 
     // Non-blocking: process callbacks for batches that are already complete
@@ -511,7 +568,7 @@ private:
     struct PoolBatch {
         std::vector<vma::Pool>                 pools;
         std::vector<UniqueAny>                 buffers;
-        std::vector<std::function<void(bool)>> destroyCallbacks;
+        std::vector<DownloadConsumerSubrangePromise> subrangePromises;
         VkDeviceSize                           bufferBytes = 0;
     };
 
@@ -520,10 +577,13 @@ private:
     void destroyBuffers(PoolBatch& batch, bool buffersReady) {
         // Invoke callbacks BEFORE clearing buffers
         // This allows download futures to evaluate chunks while buffers are still alive
-        for (auto& callback : batch.destroyCallbacks) {
-            callback(buffersReady);
+        for (auto& callback : batch.subrangePromises) {
+            if (buffersReady)
+                callback.consumeSubrange();
+            else
+                callback.cancelSubrange();
         }
-        batch.destroyCallbacks.clear();
+        batch.subrangePromises.clear();
 
         // Now safe to destroy buffers (mappings have been evaluated/cleared)
         m_totalBufferBytes -= batch.bufferBytes;
@@ -789,9 +849,9 @@ private:
         if (m_current.buffers.empty() && batch.buffers.capacity() > m_current.buffers.capacity()) {
             m_current.buffers.swap(batch.buffers);
         }
-        if (m_current.destroyCallbacks.empty() &&
-            batch.destroyCallbacks.capacity() > m_current.destroyCallbacks.capacity()) {
-            m_current.destroyCallbacks.swap(batch.destroyCallbacks);
+        if (m_current.subrangePromises.empty() &&
+            batch.subrangePromises.capacity() > m_current.subrangePromises.capacity()) {
+            m_current.subrangePromises.swap(batch.subrangePromises);
         }
 
         m_current.pools.push_back(std::move(batch.pools.back()));
@@ -855,29 +915,59 @@ struct FutureSubrange {
 // Internal State structures for DownloadFuture
 // Base State template (for HasOutput = false, foreach case - no output vector)
 template <class Fn, class StagingT, class OutputT, class Allocator, bool HasOutput>
-struct DownloadFutureState {
+struct DownloadFutureState : public DownloadConsumerInterface {
     std::vector<FutureSubrange<StagingT, Allocator>> subranges;
     Fn                                               producer;
     std::optional<SemaphoreValue>                    semaphore; // Set by DownloadFuture constructor
+    bool                                             cancelled = false;
 
     DownloadFutureState(Fn&& fn)
         : producer(std::forward<Fn>(fn)) {}
 
+    virtual void consumeSubrange(size_t index, bool ready) override {
+        consumeSubrange(subranges[index], ready);
+    }
+
+    void consumeSubrange(FutureSubrange<StagingT, Allocator>& sub, bool ready) {
+        if (sub.isEvaluated()) {
+            return; // Already evaluated
+        }
+
+        // Clear mapping (whether evaluated or cancelled), even when the
+        // producer throws
+        auto mapping = std::exchange(sub.mapping, std::nullopt);
+
+        if (ready && !isCancelled()) {
+            // GPU work complete: evaluate this subrange
+            try {
+                producer(sub.offset, mapping->span());
+            } catch (...) {
+                cancel();
+                throw;
+            }
+        } else {
+            // Cancellation requested: clear output
+            // Can happen before semaphore is set (e.g., staging pool destruction)
+            cancel();
+        }
+    }
+
     // No cancellation for foreach - it just doesn't call the producer
-    bool isCancelled() const { return false; }
+    bool isCancelled() const { return cancelled; }
     void cancel() {
         // Cancellation can happen for various reasons:
         // - User forgot to call submit() (bug)
         // - Staging pool destroyed before future evaluated (intentional)
         // We can't reliably distinguish these cases
         // assert(!"Most likely a missing staging.submit()");
-        /* no-op for foreach */
+        cancelled = true;
     }
 };
 
 // Specialization for HasOutput = true (transform case - with output vector)
 template <class Fn, class StagingT, class OutputT, class Allocator>
-struct DownloadFutureState<Fn, StagingT, OutputT, Allocator, true> {
+struct DownloadFutureState<Fn, StagingT, OutputT, Allocator, true>
+    : public DownloadConsumerInterface {
     std::vector<FutureSubrange<StagingT, Allocator>> subranges;
     Fn                                               producer;
     std::vector<OutputT>                             output;
@@ -886,6 +976,35 @@ struct DownloadFutureState<Fn, StagingT, OutputT, Allocator, true> {
     DownloadFutureState(Fn&& fn, size_t outputSize)
         : producer(std::forward<Fn>(fn))
         , output(outputSize) {}
+
+    virtual void consumeSubrange(size_t index, bool ready) override {
+        consumeSubrange(subranges[index], ready);
+    }
+
+    void consumeSubrange(FutureSubrange<StagingT, Allocator>& sub, bool ready) {
+        if (sub.isEvaluated()) {
+            return; // Already evaluated
+        }
+
+        // Clear mapping (whether evaluated or cancelled), even when the
+        // producer throws
+        auto mapping = std::exchange(sub.mapping, std::nullopt);
+
+        if (ready && !isCancelled()) {
+            // GPU work complete and not cancelled: evaluate this subrange
+            auto outputSpan = std::span(output).subspan(sub.offset, mapping->span().size());
+            try {
+                producer(sub.offset, mapping->span(), outputSpan);
+            } catch (...) {
+                cancel();
+                throw;
+            }
+        } else if (!ready) {
+            // Cancellation requested: clear output
+            // Can happen before semaphore is set (e.g., staging pool destruction)
+            cancel();
+        }
+    }
 
     // Cancelled = output cleared but subranges existed (not just zero-size)
     bool isCancelled() const { return output.empty() && !subranges.empty(); }
@@ -917,59 +1036,27 @@ public:
         : m_state(std::make_shared<State>(std::forward<Fn>(producer))) {}
 
     // Add a subrange and return callback for StagingStream to register with staging allocator
-    std::function<void(bool)> addSubrange(VkDeviceSize                         offset,
-                                          BufferMapping<StagingT, Allocator>&& mapping) {
+    DownloadConsumerSubrangePromise addSubrange(VkDeviceSize                         offset,
+                                                BufferMapping<StagingT, Allocator>&& mapping) {
         size_t idx = m_state->subranges.size();
         m_state->subranges.push_back({offset, std::move(mapping)});
 
         // Return callback for StagingStream to register with staging allocator
         // Captures shared State so it outlives the builder
-        if constexpr (HasOutput) {
-            return [state = m_state, idx](bool ready) {
-                auto& sub = state->subranges[idx];
-                if (sub.isEvaluated()) {
-                    return; // Already evaluated
-                }
-
-                if (ready && !state->isCancelled()) {
-                    // GPU work complete and not cancelled: evaluate this subrange
-                    auto outputSpan =
-                        std::span(state->output).subspan(sub.offset, sub.mapping->span().size());
-                    state->producer(sub.offset, sub.mapping->span(), outputSpan);
-                } else if (!ready) {
-                    // Cancellation requested: clear output
-                    // Can happen before semaphore is set (e.g., staging pool destruction)
-                    state->cancel();
-                }
-                // Clear mapping (whether evaluated or cancelled)
-                sub.mapping.reset();
-            };
-        } else {
-            return [state = m_state, idx](bool ready) {
-                auto& sub = state->subranges[idx];
-                if (sub.isEvaluated()) {
-                    return; // Already evaluated
-                }
-
-                if (ready) {
-                    // GPU work complete: evaluate this subrange
-                    state->producer(sub.offset, sub.mapping->span());
-                } else {
-                    // Cancellation requested: clear output
-                    // Can happen before semaphore is set (e.g., staging pool destruction)
-                    state->cancel();
-                }
-                // Clear mapping (whether evaluated or cancelled)
-                sub.mapping.reset();
-            };
-        }
+        return DownloadConsumerSubrangePromise(m_state, idx);
     }
 
     // Make state accessible to DownloadFuture for construction
     std::shared_ptr<State> m_state;
 };
 
-// Unified download future that handles both transform (with output) and foreach (no output) cases
+// Unified download future that handles both transform (with output) and foreach
+// (no output) cases
+
+// TODO: If this is destroyed before .get() or .wait(), we might be able to
+// cancel() the processing/consumer callback work if we can guarantee no other
+// future objects exist. Possibly not worth the effort as it's not the happy
+// path.
 template <class Fn, class StagingT, class OutputT, class Allocator, bool HasOutput>
 class DownloadFuture {
 public:
@@ -1007,12 +1094,7 @@ public:
         m_state->semaphore->wait(device);
         // Evaluate all subranges that haven't been evaluated yet
         for (auto& subrange : m_state->subranges) {
-            if (!subrange.isEvaluated()) {
-                auto outputSpan = std::span(m_state->output)
-                                      .subspan(subrange.offset, subrange.mapping->span().size());
-                m_state->producer(subrange.offset, subrange.mapping->span(), outputSpan);
-                subrange.mapping.reset(); // Clear mapping after evaluation (unmaps buffer)
-            }
+            m_state->consumeSubrange(subrange, true);
         }
         return m_state->output;
     }
@@ -1046,13 +1128,13 @@ public:
     template <vko::device_and_commands DeviceAndCommands, bool H = HasOutput>
         requires(!H)
     void wait(const DeviceAndCommands& device) {
+        if (m_state->isCancelled()) {
+            throw TimelineSubmitCancel();
+        }
         m_state->semaphore->wait(device);
         // Call function on all subranges that haven't been evaluated yet
         for (auto& subrange : m_state->subranges) {
-            if (!subrange.isEvaluated()) {
-                m_state->producer(subrange.offset, subrange.mapping->span());
-                subrange.mapping.reset(); // Clear mapping after evaluation (unmaps buffer)
-            }
+            m_state->consumeSubrange(subrange, true);
         }
     }
 
@@ -1077,12 +1159,12 @@ concept staging_stream = requires(T& t, VkDeviceSize size) {
     {
         t.template withStagingBuffer<int>(
             size,
-            std::declval<std::function<std::optional<std::function<void(bool)>>(
+            std::declval<std::function<std::optional<DownloadConsumerSubrangePromise>(
                 VkCommandBuffer, const BoundBuffer<int, typename T::Allocator>&, VkDeviceSize)>>())
     };
     {
         t.template withSingleAndStagingBuffer<int, int>(
-            size, std::declval<std::function<std::optional<std::function<void(bool)>>(
+            size, std::declval<std::function<std::optional<DownloadConsumerSubrangePromise>(
                       VkCommandBuffer, const BoundBuffer<int, typename T::Allocator>&,
                       const BoundBuffer<int, typename T::Allocator>&, VkDeviceSize)>>())
     };
@@ -1101,9 +1183,9 @@ template <class T, staging_stream StreamType, device_and_commands DeviceAndComma
 void upload(StreamType& stream, const DeviceAndCommands& device, BufferSpan<T> dst, Fn&& fn) {
     stream.template withStagingBuffer<T>(
         dst.size(),
-        [&, userOffset =
-                VkDeviceSize{0}](VkCommandBuffer cmd, auto& stagingBuf,
-                                 VkDeviceSize) mutable -> std::optional<std::function<void(bool)>> {
+        [&, userOffset = VkDeviceSize{0}](
+            VkCommandBuffer cmd, auto& stagingBuf,
+            VkDeviceSize) mutable -> std::optional<DownloadConsumerSubrangePromise> {
             fn(userOffset, stagingBuf.map().span());
             copyBuffer(device, cmd, BufferSpan(stagingBuf),
                        dst.subspan(userOffset, stagingBuf.size()));
@@ -1139,9 +1221,9 @@ auto download(StreamType& stream, const DeviceAndCommands& device, BufferSpan<Sr
 
     stream.template withStagingBuffer<std::remove_const_t<SrcT>>(
         src.size(),
-        [&, userOffset =
-                VkDeviceSize{0}](VkCommandBuffer cmd, auto& stagingBuf,
-                                 VkDeviceSize) mutable -> std::optional<std::function<void(bool)>> {
+        [&, userOffset = VkDeviceSize{0}](
+            VkCommandBuffer cmd, auto& stagingBuf,
+            VkDeviceSize) mutable -> std::optional<DownloadConsumerSubrangePromise> {
             copyBuffer(device, cmd, src.subspan(userOffset, stagingBuf.size()),
                        BufferSpan(stagingBuf));
             auto callback = builder.addSubrange(userOffset, stagingBuf.map());
@@ -1179,9 +1261,9 @@ auto downloadForEach(StreamType& stream, const DeviceAndCommands& device, Buffer
 
     stream.template withStagingBuffer<std::remove_const_t<T>>(
         src.size(),
-        [&, userOffset =
-                VkDeviceSize{0}](VkCommandBuffer cmd, auto& stagingBuf,
-                                 VkDeviceSize) mutable -> std::optional<std::function<void(bool)>> {
+        [&, userOffset = VkDeviceSize{0}](
+            VkCommandBuffer cmd, auto& stagingBuf,
+            VkDeviceSize) mutable -> std::optional<DownloadConsumerSubrangePromise> {
             copyBuffer(device, cmd, src.subspan(userOffset, stagingBuf.size()),
                        BufferSpan(stagingBuf));
             auto callback = builder.addSubrange(userOffset, stagingBuf.map());
@@ -1271,9 +1353,9 @@ void upload(StreamType& stream, const DeviceAndCommands& device, DeviceSpan<T> d
         throw std::out_of_range("size must match DeviceSpan size");
     stream.template withSingleAndStagingBuffer<VkCopyMemoryIndirectCommandNV, T>(
         size,
-        [&, userOffset =
-                VkDeviceSize{0}](VkCommandBuffer cmd, auto& indirectCmdBuf, auto& stagingBuf,
-                                 VkDeviceSize) mutable -> std::optional<std::function<void(bool)>> {
+        [&, userOffset = VkDeviceSize{0}](
+            VkCommandBuffer cmd, auto& indirectCmdBuf, auto& stagingBuf,
+            VkDeviceSize) mutable -> std::optional<DownloadConsumerSubrangePromise> {
             // Let user populate the staging buffer
             fn(userOffset, stagingBuf.map().span());
 
@@ -1328,7 +1410,7 @@ auto download(StreamType& stream, const DeviceAndCommands& device, DeviceSpan<T>
         .template withSingleAndStagingBuffer<VkCopyMemoryIndirectCommandNV, std::remove_const_t<T>>(
             src.size(),
             [&](VkCommandBuffer cmd, auto& indirectCmdBuf, auto& stagingBuf,
-                VkDeviceSize offset) -> std::optional<std::function<void(bool)>> {
+                VkDeviceSize offset) -> std::optional<DownloadConsumerSubrangePromise> {
                 // Setup indirect copy command
                 VkDeviceAddress srcAddr = src.data().raw() + offset * sizeof(T);
                 VkDeviceAddress dstAddr = stagingBuf.address(device);
@@ -1380,7 +1462,7 @@ auto downloadForEach(StreamType& stream, const DeviceAndCommands& device, Device
         .template withSingleAndStagingBuffer<VkCopyMemoryIndirectCommandNV, std::remove_const_t<T>>(
             src.size(),
             [&](VkCommandBuffer cmd, auto& indirectCmdBuf, auto& stagingBuf,
-                VkDeviceSize offset) -> std::optional<std::function<void(bool)>> {
+                VkDeviceSize offset) -> std::optional<DownloadConsumerSubrangePromise> {
                 // Setup indirect copy command
                 VkDeviceAddress srcAddr = src.data().raw() + offset * sizeof(T);
                 VkDeviceAddress dstAddr = stagingBuf.address(device);
@@ -1622,13 +1704,13 @@ auto download(StreamType& stream, const DeviceAndCommands& device, const ImageRe
     stream.template withStagingBufferUsed<std::byte>(
         sizeBytes,
         [&](VkCommandBuffer cmd, auto& stagingBuf, VkDeviceSize offsetBytes)
-            -> std::pair<std::optional<std::function<void(bool)>>, VkDeviceSize> {
+            -> std::pair<std::optional<DownloadConsumerSubrangePromise>, VkDeviceSize> {
             auto copyRegions = generateImageCopyRegions(
                 offsetBytes, offsetBytes + stagingBuf.sizeBytes(), region.region(), fmtInfo);
             device.vkCmdCopyImageToBuffer(cmd, region.image(), srcLayout, stagingBuf,
                                           uint32_t(copyRegions.size()), copyRegions.data());
             auto callback = builder.addSubrange(offsetBytes, stagingBuf.map());
-            return {callback, stagingBuf.sizeBytes()};
+            return {std::move(callback), stagingBuf.sizeBytes()};
         });
 
     SemaphoreValue finalSemaphore = builder.m_state->subranges.empty()
@@ -1666,13 +1748,13 @@ auto downloadForEach(StreamType& stream, const DeviceAndCommands& device, const 
     stream.template withStagingBufferUsed<std::byte>(
         imageSizeBytes(region.region(), fmtInfo),
         [&](VkCommandBuffer cmd, auto& stagingBuf, VkDeviceSize offsetBytes)
-            -> std::pair<std::optional<std::function<void(bool)>>, VkDeviceSize> {
+            -> std::pair<std::optional<DownloadConsumerSubrangePromise>, VkDeviceSize> {
             auto copyRegions = generateImageCopyRegions(
                 offsetBytes, offsetBytes + stagingBuf.sizeBytes(), region.region(), fmtInfo);
             device.vkCmdCopyImageToBuffer(cmd, region.image(), srcLayout, stagingBuf,
                                           uint32_t(copyRegions.size()), copyRegions.data());
             auto callback = builder.addSubrange(offsetBytes, stagingBuf.map());
-            return {callback, stagingBuf.sizeBytes()};
+            return {std::move(callback), stagingBuf.sizeBytes()};
         });
 
     SemaphoreValue finalSemaphore = builder.m_state->subranges.empty()
@@ -1695,7 +1777,7 @@ void upload(StreamType& stream, const DeviceAndCommands& device, const ImageRegi
     stream.template withStagingBufferUsed<std::byte>(
         imageSizeBytes(region.region(), fmtInfo),
         [&](VkCommandBuffer cmd, auto& stagingBuf, VkDeviceSize offsetBytes) mutable
-            -> std::pair<std::optional<std::function<void(bool)>>, VkDeviceSize> {
+            -> std::pair<std::optional<DownloadConsumerSubrangePromise>, VkDeviceSize> {
             // Let user populate the staging buffer
             fn(offsetBytes, stagingBuf.map().span());
 

@@ -32,7 +32,9 @@ endif()
 add_executable(vulkan_objects_tests
   src/hello_triangle.cpp
   src/test_timeline_queue.cpp
+  src/test_command_recording_exceptions.cpp
   src/test_staging.cpp
+  src/test_download_exceptions.cpp
   src/test_staging_images.cpp
   src/test_query.cpp
   src/test_pnext_chain.cpp

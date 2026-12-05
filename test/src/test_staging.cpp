@@ -9,12 +9,39 @@
 #include <future>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <memory>
 #include <numeric>
 #include <test_context_fixtures.hpp>
 #include <thread>
+#include <utility>
 #include <vko/allocator.hpp>
 #include <vko/staging_memory.hpp>
 #include <vko/timeline_queue.hpp>
+
+namespace {
+
+template <class Fn>
+class TestSubrangeConsumer final : public vko::DownloadConsumerInterface {
+public:
+    explicit TestSubrangeConsumer(Fn fn)
+        : m_fn(std::move(fn)) {}
+
+    void consumeSubrange(size_t, bool ready) override {
+        if (!std::exchange(m_consumed, true))
+            m_fn(ready);
+    }
+
+private:
+    Fn   m_fn;
+    bool m_consumed = false;
+};
+
+template <class Fn>
+vko::DownloadConsumerSubrangePromise makeTestPromise(Fn&& fn) {
+    return {std::make_shared<TestSubrangeConsumer<std::decay_t<Fn>>>(std::forward<Fn>(fn)), 0};
+}
+
+} // namespace
 
 // Use-case: Basic staging pool initialization
 // Verifies that the pool pre-allocates the minimum number of memory pools upfront,
@@ -39,10 +66,11 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_SimpleAllocation) {
                                                         /*poolSize=*/1 << 20); // 1MB pools
 
     bool  callbackInvoked = false;
-    auto* buffer          = staging.allocateUpTo<uint32_t>(100, [&callbackInvoked](bool signaled) {
-        callbackInvoked = true;
-        EXPECT_TRUE(signaled); // Should be signaled when properly released
-    });
+    auto* buffer          = staging.allocateUpTo<uint32_t>(
+        100, makeTestPromise([&callbackInvoked](bool signaled) {
+            callbackInvoked = true;
+            EXPECT_TRUE(signaled); // Should be signaled when properly released
+        }));
 
     ASSERT_NE(buffer, nullptr);
     EXPECT_EQ(buffer->size(), 100u);
@@ -79,7 +107,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_PoolRecycling) {
     VkDeviceSize initialCapacity = staging.capacity();
 
     // Allocate and release first batch
-    auto* buffer1 = staging.allocateUpTo<uint32_t>(1000, [](bool) {});
+    auto* buffer1 = staging.allocateUpTo<uint32_t>(1000, makeTestPromise([](bool) {}));
     ASSERT_NE(buffer1, nullptr);
     EXPECT_EQ(staging.capacity(), initialCapacity);
     staging.endBatch(vko::SemaphoreValue::makeSignalled());
@@ -88,7 +116,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_PoolRecycling) {
     EXPECT_EQ(staging.capacity(), initialCapacity);
 
     // Allocate second batch - should reuse pool
-    auto* buffer2 = staging.allocateUpTo<uint32_t>(1000, [](bool) {});
+    auto* buffer2 = staging.allocateUpTo<uint32_t>(1000, makeTestPromise([](bool) {}));
     ASSERT_NE(buffer2, nullptr);
 
     // Capacity should not have increased (recycled pool)
@@ -108,7 +136,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_PartialAllocation) {
 
     // Request more than pool size - should get partial allocation
     size_t hugeSize = (1 << 20) / sizeof(uint32_t); // 1MB worth of uint32_t
-    auto*  buffer   = staging.allocateUpTo<uint32_t>(hugeSize, [](bool) {});
+    auto*  buffer   = staging.allocateUpTo<uint32_t>(hugeSize, makeTestPromise([](bool) {}));
 
     ASSERT_NE(buffer, nullptr);
     EXPECT_LT(buffer->size(), hugeSize); // Should be less than requested
@@ -130,7 +158,8 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_MultiplePoolsInBatch) {
     std::vector<vko::BoundBuffer<uint32_t, vko::vma::Allocator>*> buffers;
 
     for (int i = 0; i < 10; ++i) {
-        auto* buffer = staging.allocateUpTo<uint32_t>(1000, [](bool) {}); // ~4KB each
+        auto* buffer =
+            staging.allocateUpTo<uint32_t>(1000, makeTestPromise([](bool) {})); // ~4KB each
         if (buffer) {
             buffers.push_back(buffer);
         }
@@ -154,7 +183,8 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_MaxPoolsReached) {
     // Fill up both pools completely
     std::vector<vko::BoundBuffer<uint32_t, vko::vma::Allocator>*> buffers;
     for (int i = 0; i < 100; ++i) {
-        auto* buffer = staging.allocateUpTo<uint32_t>(900, [](bool) {}); // ~3.6KB each
+        auto* buffer =
+            staging.allocateUpTo<uint32_t>(900, makeTestPromise([](bool) {})); // ~3.6KB each
         if (buffer) {
             buffers.push_back(buffer);
         } else {
@@ -166,7 +196,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_MaxPoolsReached) {
     EXPECT_GT(buffers.size(), 0u);
 
     // Next allocation should fail (at max pools, all in use)
-    auto* failedBuffer = staging.allocateUpTo<uint32_t>(100, [](bool) {});
+    auto* failedBuffer = staging.allocateUpTo<uint32_t>(100, makeTestPromise([](bool) {}));
     EXPECT_EQ(failedBuffer, nullptr);
 
     // Clean up
@@ -193,10 +223,10 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_TryWithCallback) {
             auto mapping = buffer.map();
             mapping[0]   = 3.14f;
         },
-        [&destructCalled](bool signaled) {
+        makeTestPromise([&destructCalled](bool signaled) {
             destructCalled = true;
             EXPECT_TRUE(signaled);
-        });
+        }));
 
     EXPECT_TRUE(success);
     EXPECT_TRUE(populateCalled);
@@ -222,17 +252,17 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_CallbackOnDestruct) {
                                                             /*poolSize=*/1 << 16);
 
         // Allocate but don't end batch - should get false on destruct (unsubmitted work)
-        auto* buffer1 = staging.allocateUpTo<uint32_t>(100, [&](bool signaled) {
-            callback1Called   = true;
-            callback1Signaled = signaled;
-        });
+        auto* buffer1 = staging.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool signaled) {
+                                                           callback1Called   = true;
+                                                           callback1Signaled = signaled;
+                                                       }));
         ASSERT_NE(buffer1, nullptr);
 
         // Allocate another in the same unsubmitted batch
-        auto* buffer2 = staging.allocateUpTo<uint32_t>(100, [&](bool signaled) {
-            callback2Called   = true;
-            callback2Signaled = signaled;
-        });
+        auto* buffer2 = staging.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool signaled) {
+                                                           callback2Called   = true;
+                                                           callback2Signaled = signaled;
+                                                       }));
         ASSERT_NE(buffer2, nullptr);
 
         // Destructor called here without calling endBatch()
@@ -258,38 +288,38 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_MultipleBatchesInFlight) {
     int batch3Callbacks = 0;
 
     // Batch 1
-    staging.allocateUpTo<uint32_t>(100, [&](bool s) {
-        if (s)
-            batch1Callbacks++;
-    });
-    staging.allocateUpTo<uint32_t>(100, [&](bool s) {
-        if (s)
-            batch1Callbacks++;
-    });
+    staging.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool s) {
+                                       if (s)
+                                           batch1Callbacks++;
+                                   }));
+    staging.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool s) {
+                                       if (s)
+                                           batch1Callbacks++;
+                                   }));
     auto sem1 = vko::SemaphoreValue::makeSignalled();
     staging.endBatch(sem1);
 
     // Batch 2
-    staging.allocateUpTo<uint32_t>(100, [&](bool s) {
-        if (s)
-            batch2Callbacks++;
-    });
-    staging.allocateUpTo<uint32_t>(100, [&](bool s) {
-        if (s)
-            batch2Callbacks++;
-    });
-    staging.allocateUpTo<uint32_t>(100, [&](bool s) {
-        if (s)
-            batch2Callbacks++;
-    });
+    staging.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool s) {
+                                       if (s)
+                                           batch2Callbacks++;
+                                   }));
+    staging.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool s) {
+                                       if (s)
+                                           batch2Callbacks++;
+                                   }));
+    staging.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool s) {
+                                       if (s)
+                                           batch2Callbacks++;
+                                   }));
     auto sem2 = vko::SemaphoreValue::makeSignalled();
     staging.endBatch(sem2);
 
     // Batch 3
-    staging.allocateUpTo<uint32_t>(100, [&](bool s) {
-        if (s)
-            batch3Callbacks++;
-    });
+    staging.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool s) {
+                                       if (s)
+                                           batch3Callbacks++;
+                                   }));
     auto sem3 = vko::SemaphoreValue::makeSignalled();
     staging.endBatch(sem3);
 
@@ -313,10 +343,10 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_SemaphoreNotSignaled) {
     // Create timeline semaphore
     vko::TimelineSemaphore sem(ctx->device, 0);
 
-    auto* buffer = staging.allocateUpTo<uint32_t>(100, [&](bool signaled) {
-        callbackInvoked = true;
-        EXPECT_TRUE(signaled);
-    });
+    auto* buffer = staging.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool signaled) {
+                                                      callbackInvoked = true;
+                                                      EXPECT_TRUE(signaled);
+                                                  }));
     ASSERT_NE(buffer, nullptr);
 
     VkDeviceSize sizeBeforeEnd = staging.size();
@@ -332,7 +362,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_SemaphoreNotSignaled) {
     EXPECT_FALSE(callbackInvoked);
 
     // Try to allocate more - should still work as we have pools available
-    auto* buffer2 = staging.allocateUpTo<uint32_t>(100, [](bool) {});
+    auto* buffer2 = staging.allocateUpTo<uint32_t>(100, makeTestPromise([](bool) {}));
     EXPECT_NE(buffer2, nullptr);
     staging.endBatch(vko::SemaphoreValue::makeSignalled());
 
@@ -367,30 +397,30 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_CallbackOnRecycle) {
     int callbackCount = 0;
 
     // Allocate a buffer with callback from first pool
-    staging.allocateUpTo<uint32_t>(100, [&](bool s) {
-        if (s)
-            callbackCount++;
-    });
+    staging.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool s) {
+                                       if (s)
+                                           callbackCount++;
+                                   }));
     staging.endBatch(vko::SemaphoreValue::makeSignalled());
 
     // Callback should NOT be invoked by endBatch
     EXPECT_EQ(callbackCount, 0) << "endBatch() should not invoke callbacks";
 
     // Allocate from second pool - first pool is still not recycled
-    staging.allocateUpTo<uint32_t>(100, [](bool) {});
+    staging.allocateUpTo<uint32_t>(100, makeTestPromise([](bool) {}));
     EXPECT_EQ(callbackCount, 0) << "Callback not yet invoked (using different pool)";
     staging.endBatch(vko::SemaphoreValue::makeSignalled());
     EXPECT_EQ(callbackCount, 0) << "endBatch() should not invoke callbacks";
 
     // Allocate from third pool - first pool still not recycled
-    staging.allocateUpTo<uint32_t>(100, [](bool) {});
+    staging.allocateUpTo<uint32_t>(100, makeTestPromise([](bool) {}));
     EXPECT_EQ(callbackCount, 0) << "Callback not yet invoked (using third pool)";
     staging.endBatch(vko::SemaphoreValue::makeSignalled());
     EXPECT_EQ(callbackCount, 0) << "endBatch() should not invoke callbacks";
 
     // Now all 3 pools are in use. Next allocation MUST recycle first batch's pool.
     // This is when the callback gets invoked - at the last possible moment.
-    staging.allocateUpTo<uint32_t>(100, [](bool) {});
+    staging.allocateUpTo<uint32_t>(100, makeTestPromise([](bool) {}));
     EXPECT_EQ(callbackCount, 1) << "Callback should be invoked when recycling pool";
 
     staging.endBatch(vko::SemaphoreValue::makeSignalled());
@@ -413,7 +443,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_MemoryAlignment) {
     std::vector<vko::BoundBuffer<uint32_t, vko::vma::Allocator>*> buffers;
 
     for (int i = 0; i < 10; ++i) {
-        auto* buffer = staging.allocateUpTo<uint32_t>(100, [](bool) {});
+        auto* buffer = staging.allocateUpTo<uint32_t>(100, makeTestPromise([](bool) {}));
         if (buffer) {
             buffers.push_back(buffer);
 
@@ -449,7 +479,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_WaitFreesBuffersNotPools) {
 
     // Allocate buffers using multiple pools
     for (int i = 0; i < 20; ++i) {
-        auto* buffer = staging.allocateUpTo<uint32_t>(1000, [](bool) {});
+        auto* buffer = staging.allocateUpTo<uint32_t>(1000, makeTestPromise([](bool) {}));
         if (!buffer)
             break;
     }
@@ -479,7 +509,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_MoveSemantics) {
                                                          /*minPools=*/1, /*maxPools=*/3,
                                                          /*poolSize=*/1 << 16);
 
-    staging1.allocateUpTo<uint32_t>(100, [&](bool s) { callback1Called = s; });
+    staging1.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool s) { callback1Called = s; }));
     VkDeviceSize size1 = staging1.size();
     EXPECT_GT(size1, 0u);
 
@@ -487,7 +517,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_MoveSemantics) {
     vko::vma::RecyclingStagingPool<vko::Device> staging2(std::move(staging1));
     EXPECT_EQ(staging2.size(), size1);
 
-    staging2.allocateUpTo<uint32_t>(100, [&](bool s) { callback2Called = s; });
+    staging2.allocateUpTo<uint32_t>(100, makeTestPromise([&](bool s) { callback2Called = s; }));
 
     // Move assign
     vko::vma::RecyclingStagingPool<vko::Device> staging3(ctx->device, ctx->allocator,
@@ -523,7 +553,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_EmptyBatch) {
     EXPECT_EQ(staging.capacity(), initialCapacity);
 
     // Should still be able to allocate normally
-    auto* buffer = staging.allocateUpTo<uint32_t>(100, [](bool) {});
+    auto* buffer = staging.allocateUpTo<uint32_t>(100, makeTestPromise([](bool) {}));
     EXPECT_NE(buffer, nullptr);
 
     staging.endBatch(vko::SemaphoreValue::makeSignalled());
@@ -544,7 +574,8 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_BlockingBehavior) {
     // Fill both pools completely
     std::vector<vko::BoundBuffer<uint32_t, vko::vma::Allocator>*> buffers;
     for (int i = 0; i < 100; ++i) {
-        auto* buffer = staging.allocateUpTo<uint32_t>(900, [](bool) {}); // ~3.6KB each
+        auto* buffer =
+            staging.allocateUpTo<uint32_t>(900, makeTestPromise([](bool) {})); // ~3.6KB each
         if (!buffer)
             break;
         buffers.push_back(buffer);
@@ -566,7 +597,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_BlockingBehavior) {
 
     std::thread allocThread([&]() {
         allocationStarted   = true;
-        threadBuffer        = staging.allocateUpTo<uint32_t>(100, [](bool) {});
+        threadBuffer        = staging.allocateUpTo<uint32_t>(100, makeTestPromise([](bool) {}));
         allocationCompleted = true;
     });
 
@@ -654,12 +685,12 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_PartialAllocationWithRemainder) {
     VkDeviceSize almostFullSize = (poolSize - bytesToLeave) / sizeof(uint32_t);
 
     // Step 1: Allocate almost the entire pool
-    auto* buffer1 = staging.allocateUpTo<uint32_t>(almostFullSize, [](bool) {});
+    auto* buffer1 = staging.allocateUpTo<uint32_t>(almostFullSize, makeTestPromise([](bool) {}));
     ASSERT_NE(buffer1, nullptr);
     EXPECT_EQ(buffer1->size(), almostFullSize);
 
     // Step 2: Allocate 1 element - should fit in remaining space
-    auto* buffer2 = staging.allocateUpTo<uint32_t>(1, [](bool) {});
+    auto* buffer2 = staging.allocateUpTo<uint32_t>(1, makeTestPromise([](bool) {}));
     ASSERT_NE(buffer2, nullptr);
     EXPECT_EQ(buffer2->size(), 1u);
 
@@ -669,7 +700,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_PartialAllocationWithRemainder) {
     // Step 3: Request a full pool's worth - current pool is exhausted after alignment
     // Attempt 0: Current pool has insufficient space after alignment, skips
     // Attempt 1: Gets new pool and allocates from it
-    auto* buffer3 = staging.allocateUpTo<uint32_t>(elementsInPool, [](bool) {});
+    auto* buffer3 = staging.allocateUpTo<uint32_t>(elementsInPool, makeTestPromise([](bool) {}));
     ASSERT_NE(buffer3, nullptr);
 
     // Should get exactly what we requested from the fresh pool
@@ -2431,7 +2462,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_ActualDataTransfer) {
                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, ctx->allocator);
 
     // Upload via staging buffer
-    auto* uploadStaging = staging.allocateUpTo<uint32_t>(numElements, [](bool) {});
+    auto* uploadStaging = staging.allocateUpTo<uint32_t>(numElements, makeTestPromise([](bool) {}));
     ASSERT_NE(uploadStaging, nullptr);
     ASSERT_EQ(uploadStaging->size(), numElements);
 
@@ -2448,14 +2479,15 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_ActualDataTransfer) {
                     vko::BufferSpan(deviceBuffer));
 
     auto               uploadSemaphore     = queue.nextSubmitSemaphore();
-    vko::CommandBuffer uploadCommandBuffer = cmd.end();
+    vko::CommandBuffer uploadCommandBuffer = std::move(cmd).end();
     queue.submit(ctx->device, {}, uploadCommandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     staging.endBatch(uploadSemaphore);
     uploadSemaphore.wait(ctx->device);
     staging.wait();
 
     // Download to verify
-    auto* downloadStaging = staging.allocateUpTo<uint32_t>(numElements, [](bool) {});
+    auto* downloadStaging =
+        staging.allocateUpTo<uint32_t>(numElements, makeTestPromise([](bool) {}));
     ASSERT_NE(downloadStaging, nullptr);
 
     cmd = ctx->beginRecording(pool);
@@ -2463,7 +2495,7 @@ TEST_F(UnitTestFixture, RecyclingStagingPool_ActualDataTransfer) {
                     vko::BufferSpan(*downloadStaging));
 
     auto               downloadSemaphore     = queue.nextSubmitSemaphore();
-    vko::CommandBuffer downloadCommandBuffer = cmd.end();
+    vko::CommandBuffer downloadCommandBuffer = std::move(cmd).end();
     queue.submit(ctx->device, {}, downloadCommandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     staging.endBatch(downloadSemaphore);
     downloadSemaphore.wait(ctx->device);
@@ -2505,7 +2537,7 @@ struct FailingStagingAllocator {
     // Overload with per-buffer callback - also fails
     template <class T>
     bool tryWith(size_t, std::function<void(const vko::BoundBuffer<T, Allocator>&)>,
-                 std::function<void(bool)>) {
+                 vko::DownloadConsumerSubrangePromise) {
         return false;
     }
 
@@ -2516,7 +2548,7 @@ struct FailingStagingAllocator {
     }
 
     template <class T>
-    vko::BoundBuffer<T, Allocator>* allocateUpTo(size_t, std::function<void(bool)>) {
+    vko::BoundBuffer<T, Allocator>* allocateUpTo(size_t, vko::DownloadConsumerSubrangePromise) {
         return nullptr;
     }
 
@@ -2528,7 +2560,7 @@ struct FailingStagingAllocator {
         return std::nullopt;
     }
 
-    void                     registerBatchCallback(std::function<void(bool)>) {}
+    void                     registerBatchCallback(vko::DownloadConsumerSubrangePromise) {}
     void                     endBatch(vko::SemaphoreValue) {}
     void                     poll() {}
     void                     wait() {}
@@ -2702,7 +2734,7 @@ TEST_F(UnitTestFixture, StagingStream_QueueFamilyTransition) {
                                      &releaseBarrier, 0, nullptr);
 
     auto               releaseSemaphore     = queue1.nextSubmitSemaphore();
-    vko::CommandBuffer releaseCommandBuffer = cmd1.end();
+    vko::CommandBuffer releaseCommandBuffer = std::move(cmd1).end();
     queue1.submit(ctx->device, {}, releaseCommandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     releaseSemaphore.wait(ctx->device);
 
@@ -2738,7 +2770,7 @@ TEST_F(UnitTestFixture, StagingStream_QueueFamilyTransition) {
                                      &acquireBarrier, 0, nullptr);
 
     auto               acquireSemaphore     = queue2.nextSubmitSemaphore();
-    vko::CommandBuffer acquireCommandBuffer = cmd2.end();
+    vko::CommandBuffer acquireCommandBuffer = std::move(cmd2).end();
     queue2.submit(ctx->device, {}, acquireCommandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     acquireSemaphore.wait(ctx->device);
 
@@ -2779,7 +2811,7 @@ TEST_F(UnitTestFixture, StagingStream_AtomicPairAllocation_ExactFit) {
     streaming.withSingleAndStagingBuffer<VkCopyMemoryIndirectCommandNV, std::byte>(
         dataSize,
         [&](VkCommandBuffer, auto& cmd, auto& data,
-            VkDeviceSize) -> std::optional<std::function<void(bool)>> {
+            VkDeviceSize) -> std::optional<vko::DownloadConsumerSubrangePromise> {
             callCount++;
             EXPECT_EQ(cmd.size(), 1u);
             EXPECT_GT(data.size(), 0u);
@@ -2811,7 +2843,7 @@ TEST_F(UnitTestFixture, StagingStream_AtomicPairAllocation_Chunking) {
     streaming.withSingleAndStagingBuffer<VkCopyMemoryIndirectCommandNV, std::byte>(
         dataSize,
         [&](VkCommandBuffer, auto& cmd, auto& data,
-            VkDeviceSize offset) -> std::optional<std::function<void(bool)>> {
+            VkDeviceSize offset) -> std::optional<vko::DownloadConsumerSubrangePromise> {
             callCount++;
             EXPECT_EQ(cmd.size(), 1u);
             EXPECT_EQ(offset, totalProcessed);
@@ -2843,7 +2875,7 @@ TEST_F(UnitTestFixture, StagingStream_AtomicPairAllocation_OffsetTracking) {
     streaming.withSingleAndStagingBuffer<VkCopyMemoryIndirectCommandNV, std::byte>(
         largeSize,
         [&](VkCommandBuffer, auto&, auto&,
-            VkDeviceSize offset) -> std::optional<std::function<void(bool)>> {
+            VkDeviceSize offset) -> std::optional<vko::DownloadConsumerSubrangePromise> {
             offsets.push_back(offset);
             return std::nullopt;
         });
@@ -3808,7 +3840,7 @@ TEST_F(UnitTestFixture, StagingStream_DedicatedStagingPool_AtomicPairAllocation)
     streaming.withSingleAndStagingBuffer<VkCopyMemoryIndirectCommandNV, std::byte>(
         dataSize,
         [&](VkCommandBuffer, auto& cmd, auto& data,
-            VkDeviceSize) -> std::optional<std::function<void(bool)>> {
+            VkDeviceSize) -> std::optional<vko::DownloadConsumerSubrangePromise> {
             callCount++;
             EXPECT_EQ(cmd.size(), 1u);
             // DedicatedStagingPool always allocates full size

@@ -511,7 +511,7 @@ TEST_F(UnitTestFixture, DISABLED_StagingPoolReuseBugReproVMA) {
                                                     gpuBuffers[di].buffer, 1, &copyRegion);
                         memoryBarrierHammer(recording);
 
-                        vko::CommandBuffer cmdBuf     = recording.end();
+                        vko::CommandBuffer cmdBuf     = std::move(recording).end();
                         VkCommandBuffer    cmd        = cmdBuf;
                         VkSubmitInfo       submitInfo = {
                                   .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -562,7 +562,7 @@ TEST_F(UnitTestFixture, DISABLED_StagingPoolReuseBugReproVMA) {
                 };
                 ctx->device.vkCmdPipelineBarrier2(recording, &depInfo);
 
-                vko::CommandBuffer cmdBuf     = recording.end();
+                vko::CommandBuffer cmdBuf     = std::move(recording).end();
                 VkCommandBuffer    cmd        = cmdBuf;
                 VkSubmitInfo       submitInfo = {
                           .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -755,7 +755,7 @@ TEST_F(UnitTestFixture, DISABLED_StagingPoolReuseBugReproVMA) {
                     };
                     ctx->device.vkCmdPipelineBarrier2(recording, &depInfo);
 
-                    vko::CommandBuffer cmdBuf     = recording.end();
+                    vko::CommandBuffer cmdBuf     = std::move(recording).end();
                     VkCommandBuffer    cmd        = cmdBuf;
                     VkSubmitInfo       submitInfo = {
                               .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1048,7 +1048,7 @@ TEST_F(UnitTestFixture, DISABLED_StagingPoolReuseBugReproVKOnly) {
             memoryBarrierHammer(recording);
             ctx->device.vkCmdPipelineBarrier2(recording, &depInfo);
             memoryBarrierHammer(recording);
-            vko::CommandBuffer cmdBuf     = recording.end();
+            vko::CommandBuffer cmdBuf     = std::move(recording).end();
             VkCommandBuffer    cmd        = cmdBuf;
             VkSubmitInfo       submitInfo = {
                       .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1194,7 +1194,7 @@ TEST_F(UnitTestFixture, DISABLED_StagingPoolReuseBugReproVKOnly) {
             ctx->device.vkCmdFillBuffer(recording, gpuBuffers[i].buffer, 0, VK_WHOLE_SIZE,
                                         SENTINEL);
         }
-        vko::CommandBuffer cmdBuf     = recording.end();
+        vko::CommandBuffer cmdBuf     = std::move(recording).end();
         VkCommandBuffer    cmd        = cmdBuf;
         VkSubmitInfo       submitInfo = {
                   .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1321,7 +1321,7 @@ TEST_F(UnitTestFixture, DISABLED_StagingPoolReuseBugReproVKOnly) {
                                                     gpuBuffers[di].buffer, 1, &copyRegion);
                         memoryBarrierHammer(recording);
 
-                        vko::CommandBuffer cmdBuf     = recording.end();
+                        vko::CommandBuffer cmdBuf     = std::move(recording).end();
                         VkCommandBuffer    cmd        = cmdBuf;
                         VkSubmitInfo       submitInfo = {
                                   .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1390,7 +1390,7 @@ TEST_F(UnitTestFixture, DISABLED_StagingPoolReuseBugReproVKOnly) {
                     memoryBarrierHammer(recording);
                     ctx->device.vkCmdPipelineBarrier2(recording, &depInfo);
                     memoryBarrierHammer(recording);
-                    vko::CommandBuffer cmdBuf     = recording.end();
+                    vko::CommandBuffer cmdBuf     = std::move(recording).end();
                     VkCommandBuffer    cmd        = cmdBuf;
                     VkSubmitInfo       submitInfo = {
                               .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1514,7 +1514,7 @@ TEST_F(UnitTestFixture, DISABLED_StagingPoolReuseBugReproVKOnly) {
                     ctx->device.vkCmdPipelineBarrier2(recording, &depInfo);
                     memoryBarrierHammer(recording);
 
-                    vko::CommandBuffer cmdBuf     = recording.end();
+                    vko::CommandBuffer cmdBuf     = std::move(recording).end();
                     VkCommandBuffer    cmd        = cmdBuf;
                     VkSubmitInfo       submitInfo = {
                               .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1866,7 +1866,7 @@ TEST_F(UnitTestFixture, DISABLED_StagingPoolReuseBugReproMinimal) {
                 };
                 ctx->device.vkCmdPipelineBarrier2(recording, &dep3);
 
-                vko::CommandBuffer cmdBuf     = recording.end();
+                vko::CommandBuffer cmdBuf     = std::move(recording).end();
                 VkCommandBuffer    cmd        = cmdBuf;
                 VkSubmitInfo       submitInfo = {
                           .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,

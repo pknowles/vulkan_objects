@@ -60,7 +60,7 @@ TEST_F(UnitTestFixture, QueryBatch_TimestampProfiling_NonShared) {
                                             VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 
     auto               submitSemaphore = queue.nextSubmitSemaphore();
-    vko::CommandBuffer cmdBuffer       = recording.end();
+    vko::CommandBuffer cmdBuffer       = std::move(recording).end();
     queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, cmdBuffer,
                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
@@ -109,7 +109,7 @@ TEST_F(UnitTestFixture, QueryBatch_TimestampProfiling_Shared) {
                                             VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 
     auto               submitSemaphore = queue.nextSubmitSemaphore();
-    vko::CommandBuffer cmdBuffer       = recording.end();
+    vko::CommandBuffer cmdBuffer       = std::move(recording).end();
     queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, cmdBuffer,
                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
@@ -148,7 +148,7 @@ TEST_F(UnitTestFixture, ScopedQuery_Occlusion_NonShared) {
     }
 
     auto               submitSemaphore = queue.nextSubmitSemaphore();
-    vko::CommandBuffer cmdBuffer       = recording.end();
+    vko::CommandBuffer cmdBuffer       = std::move(recording).end();
     queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, cmdBuffer,
                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
@@ -176,7 +176,7 @@ TEST_F(UnitTestFixture, ScopedQuery_Occlusion_Shared) {
     }();
 
     auto               submitSemaphore = queue.nextSubmitSemaphore();
-    vko::CommandBuffer cmdBuffer       = recording.end();
+    vko::CommandBuffer cmdBuffer       = std::move(recording).end();
     queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, cmdBuffer,
                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
@@ -217,7 +217,7 @@ TEST_F(UnitTestFixture, QueryBatch_SharedHandlesSurviveBatchDestruction) {
                                            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 
         auto               submitSemaphore = queue.nextSubmitSemaphore();
-        vko::CommandBuffer cmdBuffer       = recording.end();
+        vko::CommandBuffer cmdBuffer       = std::move(recording).end();
         queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, cmdBuffer,
                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
@@ -265,7 +265,7 @@ TEST_F(UnitTestFixture, QueryBatch_PoolRecycling) {
         }
 
         auto submitSemaphore = queue.nextSubmitSemaphore();
-        cmdBuffer1           = recording.end();
+        cmdBuffer1           = std::move(recording).end();
         queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, *cmdBuffer1,
                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
@@ -293,7 +293,7 @@ TEST_F(UnitTestFixture, QueryBatch_PoolRecycling) {
                                          VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 
         auto submitSemaphore = queue.nextSubmitSemaphore();
-        cmdBuffer2           = recording.end();
+        cmdBuffer2           = std::move(recording).end();
         queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, *cmdBuffer2,
                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
@@ -337,7 +337,7 @@ TEST_F(UnitTestFixture, QueryBatch_MultiFrameRecycling) {
                                VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 
         auto submitSemaphore = queue.nextSubmitSemaphore();
-        cmdBuffers.push_back(recording.end());
+        cmdBuffers.push_back(std::move(recording).end());
         queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, cmdBuffers.back(),
                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
@@ -386,7 +386,7 @@ TEST_F(UnitTestFixture, QueryBatch_RecyclingWhileHoldingHandles) {
                                                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
 
         auto submitSemaphore = queue.nextSubmitSemaphore();
-        cmdBuffers.push_back(recording.end());
+        cmdBuffers.push_back(std::move(recording).end());
         queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, cmdBuffers.back(),
                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
@@ -434,7 +434,7 @@ TEST_F(UnitTestFixture, QueryBatch_MultiplePools) {
     }
 
     auto               submitSemaphore = queue.nextSubmitSemaphore();
-    vko::CommandBuffer cmdBuffer       = recording.end();
+    vko::CommandBuffer cmdBuffer       = std::move(recording).end();
     queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, cmdBuffer,
                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
@@ -459,7 +459,7 @@ TEST_F(UnitTestFixture, QueryBatch_EmptyBatch) {
     vko::TimestampQueryBatchBuilder<> builder;
 
     auto               recording       = ctx->beginRecording(commandPool);
-    vko::CommandBuffer cmdBuffer       = recording.end();
+    vko::CommandBuffer cmdBuffer       = std::move(recording).end();
     auto               submitSemaphore = queue.nextSubmitSemaphore();
     queue.submit(ctx->device, std::initializer_list<VkSemaphoreSubmitInfo>{}, cmdBuffer,
                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);

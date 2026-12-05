@@ -40,7 +40,8 @@ VkCommandBuffer recordCommands(const DeviceCommands& vk, VkCommandPool commandPo
 
 // TODO: maybe remove. I love the compile-time state this provides, but for it
 // to actually be useful the vkCmd*() commands would need to only accept the
-// recording command buffer
+// recording command buffer. Another idea is to make a RecordedCommandBuffer
+// that must be constructed with a lambda that fills it.
 class RecordingCommandBuffer {
 public:
     template <device_commands DeviceCommands>
@@ -53,7 +54,7 @@ public:
     operator VkCommandBuffer() const& { return m_commandBuffer; }
     operator VkCommandBuffer() && = delete;
     bool            engaged() const { return m_commandBuffer.engaged(); }
-    CommandBuffer&& end() {
+    CommandBuffer&& end() && {
         assert(engaged());
         if (engaged())
             check(vkEndCommandBuffer(m_commandBuffer));
@@ -65,6 +66,7 @@ private:
     PFN_vkEndCommandBuffer vkEndCommandBuffer;
 };
 
+// Strictly only for use as a scoped object; destructor throws
 class ImmediateCommandBuffer {
 public:
     template <device_and_commands DeviceAndCommands>
@@ -85,8 +87,7 @@ public:
         , vkQueueSubmit(vk.vkQueueSubmit)
         , vkQueueWaitIdle(vk.vkQueueWaitIdle) {}
     ImmediateCommandBuffer(ImmediateCommandBuffer&& other) noexcept = default;
-    ImmediateCommandBuffer& operator=(ImmediateCommandBuffer&& other) noexcept
-    {
+    ImmediateCommandBuffer& operator=(ImmediateCommandBuffer&& other) {
         submit();
         m_commandBuffer = std::move(other.m_commandBuffer);
         m_queue = other.m_queue;
@@ -94,8 +95,16 @@ public:
         vkQueueWaitIdle = other.vkQueueWaitIdle;
         return *this;
     }
-    ~ImmediateCommandBuffer() {
-        submit();
+    ~ImmediateCommandBuffer() noexcept(
+        false) /* NEVER DO THIS! TODO: use lambdas instead of scoped objects */ {
+        try {
+            submit();
+        } catch (const std::exception& e) {
+            if (std::uncaught_exceptions() <= m_initialExceptionCount)
+                throw; // destructor may throw from a scoped object
+            else
+                ignoreException(e);
+        }
     }
     void addWait(VkSemaphore semaphore, VkPipelineStageFlags stageMask) {
         m_waitSemaphores.push_back(semaphore);
@@ -105,7 +114,9 @@ public:
     operator VkCommandBuffer() const { return m_commandBuffer; }
     void submit() {
         if (m_commandBuffer.engaged()) {
-            CommandBuffer cmd(m_commandBuffer.end());
+            simple::RecordingCommandBuffer recordingCmd(
+                std::move(m_commandBuffer)); // Tmp - if end() fails, destroy it
+            CommandBuffer cmd(std::move(recordingCmd).end());
             VkSubmitInfo  submitInfo{
                  .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                  .pNext                = nullptr,
@@ -130,6 +141,7 @@ private:
     std::vector<VkSemaphore>          m_signalSemaphores;
     PFN_vkQueueSubmit                 vkQueueSubmit;
     PFN_vkQueueWaitIdle               vkQueueWaitIdle;
+    int                               m_initialExceptionCount = std::uncaught_exceptions();
 };
 
 } // namespace simple
@@ -169,8 +181,8 @@ public:
                                 }) {}
 
     CyclingCommandBuffer(CyclingCommandBuffer&&) = default;
-    CyclingCommandBuffer& operator=(CyclingCommandBuffer&& other) noexcept {
-        tryWait();
+    CyclingCommandBuffer& operator=(CyclingCommandBuffer&& other) {
+        wait(); // may throw
         m_device       = other.m_device;
         m_queue        = other.m_queue;
         m_commandPool  = std::move(other.m_commandPool);
@@ -179,7 +191,13 @@ public:
         return *this;
     }
 
-    ~CyclingCommandBuffer() { std::ignore = tryWait(); }
+    ~CyclingCommandBuffer() {
+        try {
+            wait();
+        } catch (const std::exception& e) {
+            ignoreException(e);
+        }
+    }
 
     // Manual submission interface.
     SemaphoreValue submit(VkPipelineStageFlags2 timelineSemaphoreStageMask) {
@@ -200,7 +218,9 @@ public:
         }
 
         SemaphoreValue result = m_current->promise.futureValue();
-        CommandBuffer  cmd(m_current->cmd.end());
+        simple::RecordingCommandBuffer recordingCmd(
+            std::move(m_current->cmd)); // Tmp - if end() fails, destroy it
+        CommandBuffer cmd(std::move(recordingCmd).end());
 
         if (m_pendingWaits.empty()) {
             m_queue.get().submit(m_device.get(), std::forward<WaitRange>(waitInfos), cmd,
@@ -267,6 +287,17 @@ public:
     const DeviceAndCommands& device() const { return m_device.get(); }
     Queue&                   queue() { return m_queue.get(); }
 
+    // Discard the current command buffer, destroying the command buffer and
+    // breaking pending future submit promises.
+    // TODO: This object is fundamentally dangerous since exceptions can easily
+    // leave half-recorded command buffers with promises alive beyond the time
+    // it should be clear the commands will never be submitted. It may also
+    // leave waiting for in-flight completion happening too late. An idea to
+    // solve this is to split the object into a pool of command buffers and
+    // another to hold m_current. This way, m_current can be owned by an object
+    // that goes out of scope after all submissions should have been made.
+    void cancelCurrent() { m_current.reset(); }
+
 private:
     struct InFlightCmd {
         CommandBuffer  commandBuffer;
@@ -301,14 +332,11 @@ private:
                              VK_COMMAND_BUFFER_LEVEL_PRIMARY);
     }
 
-    // Wait for all in-flight command buffers to complete before destroying the command pool
-    bool tryWait() const {
-        bool result = true;
+    // Wait for all in-flight command buffers to complete
+    void wait() const {
         for (auto& inFlight : m_inFlightCmds) {
-            // tryWait returns false if cancelled/never submitted, but won't throw
-            result = inFlight.readySemaphore.tryWait(m_device.get()) && result;
+            inFlight.readySemaphore.wait(m_device.get());
         }
-        return result;
     }
 
     std::reference_wrapper<const DeviceAndCommands> m_device;
